@@ -1,0 +1,31 @@
+[package]
+name = "longbow"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A Lua-scripted API sync engine"
+license = "MIT"
+repository = "https://github.com/longbow-rs/longbow"
+readme = "README.md"
+authors = ["Jens Hermansson"]
+keywords = ["data", "connector", "etl", "api", "sync"]
+categories = ["command-line-utilities", "data-structures"]
+exclude = ["config/", "connectors/", "data/", "plan.md"]
+
+[[bin]]
+name = "longbow"
+path = "src/main.rs"
+
+[dependencies]
+mlua = { version = "0.10", features = ["lua54", "async", "send", "serialize", "vendored"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+parquet = "54"
+arrow = { version = "54", features = ["json"] }
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+base64 = "0.22"
+regex = "1"
