@@ -1,5 +1,8 @@
--- GitHub public API connector (no auth required)
--- Fetches public repos for a given user
+--[[ @longbow
+name = "github_public"
+version = "0.2.0"
+description = "GitHub public repos for a given user (no auth required)"
+]]
 
 return function(p)
     p.base_url("https://api.github.com")

@@ -1,5 +1,8 @@
--- GitHub connector
--- Syncs user repositories and starred repos
+--[[ @longbow
+name = "github"
+version = "0.2.0"
+description = "GitHub user repositories and starred repos"
+]]
 
 return function(p)
     p.base_url("https://api.github.com")

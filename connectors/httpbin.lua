@@ -1,4 +1,8 @@
--- Test connector using httpbin.org
+--[[ @longbow
+name = "httpbin"
+version = "0.1.0"
+description = "Test connector using httpbin.org"
+]]
 
 return function(p)
     p.base_url("https://httpbin.org")

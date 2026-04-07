@@ -18,3 +18,4 @@ pub mod runtime;
 pub mod strategy;
 
 pub use error::{LongbowError, Result};
+pub use pipeline::{ConnectorMeta, EndpointResult, RunResult};

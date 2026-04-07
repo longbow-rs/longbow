@@ -1,4 +1,8 @@
--- Test connector using httpbin.org with Parquet output
+--[[ @longbow
+name = "httpbin_parquet"
+version = "0.1.0"
+description = "Test connector using httpbin.org with Parquet output"
+]]
 
 return function(p)
     p.base_url("https://httpbin.org")

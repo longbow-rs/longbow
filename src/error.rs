@@ -28,8 +28,11 @@ pub enum LongbowError {
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
 
-    #[error("YAML parse error: {0}")]
-    YamlError(#[from] serde_yaml::Error),
+    #[error("TOML parse error: {0}")]
+    TomlError(#[from] toml::de::Error),
+
+    #[error("TOML serialization error: {0}")]
+    TomlSerError(#[from] toml::ser::Error),
 
     #[error("Arrow error: {0}")]
     ArrowError(#[from] arrow::error::ArrowError),

@@ -3,9 +3,68 @@ use crate::error::{LongbowError, Result};
 use crate::http::HttpClient;
 use crate::strategy::{NextPage, OutputConfig, RateLimitResult, RetryDecision, Strategy};
 use mlua::{Function, Lua, RegistryKey, Table, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
+
+/// Metadata parsed from a connector's TOML frontmatter block.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ConnectorMeta {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub source_hash: String,
+}
+
+/// Parse TOML frontmatter from a Lua connector source.
+///
+/// Looks for `--[[ @longbow` ... `]]` markers. If found, parses the
+/// TOML between them for name/version/description. Always computes
+/// a SHA-256 hash of the full source.
+pub fn parse_frontmatter(source: &str) -> ConnectorMeta {
+    let hash = format!("{:x}", Sha256::digest(source.as_bytes()));
+
+    let start_marker = "--[[ @longbow";
+    let end_marker = "]]";
+
+    let Some(start) = source.find(start_marker) else {
+        return ConnectorMeta {
+            source_hash: hash,
+            ..Default::default()
+        };
+    };
+
+    let toml_start = start + start_marker.len();
+    let Some(end) = source[toml_start..].find(end_marker) else {
+        return ConnectorMeta {
+            source_hash: hash,
+            ..Default::default()
+        };
+    };
+
+    let toml_text = &source[toml_start..toml_start + end];
+
+    #[derive(serde::Deserialize)]
+    struct FrontmatterFields {
+        name: Option<String>,
+        version: Option<String>,
+        description: Option<String>,
+    }
+
+    match toml::from_str::<FrontmatterFields>(toml_text) {
+        Ok(fields) => ConnectorMeta {
+            name: fields.name,
+            version: fields.version,
+            description: fields.description,
+            source_hash: hash,
+        },
+        Err(_) => ConnectorMeta {
+            source_hash: hash,
+            ..Default::default()
+        },
+    }
+}
 
 /// Endpoint configuration
 #[derive(Debug)]
@@ -17,7 +76,8 @@ pub struct Endpoint {
     pub headers: HashMap<String, String>,
     pub map_fn: Option<RegistryKey>,
     pub records_path: Option<String>,
-    pub on_complete: Option<RegistryKey>,
+    pub primary_key: Vec<String>,
+    pub cursor_field: Option<String>,
 }
 
 /// Pipeline configuration built from Lua connector
@@ -32,12 +92,11 @@ pub struct Pipeline {
     pub output: Option<OutputConfig>,
     pub endpoints: Vec<Endpoint>,
     pub config: serde_json::Value,
-    pub state: serde_json::Value,
-    pub middleware: Vec<RegistryKey>,
+    pub meta: ConnectorMeta,
 }
 
 impl Pipeline {
-    pub fn new(config: serde_json::Value) -> Self {
+    pub fn new(config: serde_json::Value, meta: ConnectorMeta) -> Self {
         Self {
             base_url: None,
             auth: None,
@@ -47,10 +106,29 @@ impl Pipeline {
             output: None,
             endpoints: Vec::new(),
             config,
-            state: serde_json::json!({}),
-            middleware: Vec::new(),
+            meta,
         }
     }
+}
+
+/// Result of executing a pipeline
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RunResult {
+    pub meta: ConnectorMeta,
+    pub endpoints: Vec<EndpointResult>,
+    pub duration_ms: u64,
+}
+
+/// Result of syncing a single endpoint
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EndpointResult {
+    pub name: String,
+    pub parquet_path: Option<String>,
+    pub rows: usize,
+    pub primary_key: Vec<String>,
+    pub cursor_field: Option<String>,
+    pub cursor_value: Option<String>,
+    pub duration_ms: u64,
 }
 
 /// Internal storage for pipeline data in Lua registry
@@ -70,7 +148,6 @@ pub(crate) fn create_pipeline_userdata(
     storage.set("retry", Value::Nil)?;
     storage.set("output", Value::Nil)?;
     storage.set("endpoints", lua.create_table()?)?;
-    storage.set("middleware", lua.create_table()?)?;
 
     lua.set_named_registry_value(PIPELINE_REGISTRY_KEY, storage)?;
 
@@ -136,18 +213,6 @@ pub(crate) fn create_pipeline_userdata(
         })?,
     )?;
 
-    // p.use(middleware_fn)
-    p.set(
-        "use",
-        lua.create_function(|lua, func: Function| {
-            let storage: Table = lua.named_registry_value(PIPELINE_REGISTRY_KEY)?;
-            let middleware: Table = storage.get("middleware")?;
-            let len = middleware.raw_len();
-            middleware.set(len + 1, func)?;
-            Ok(())
-        })?,
-    )?;
-
     // p.endpoint(name, config)
     p.set(
         "endpoint",
@@ -174,8 +239,12 @@ pub(crate) fn create_pipeline_userdata(
                 config.get::<Value>("records_path").unwrap_or(Value::Nil),
             )?;
             endpoint.set(
-                "on_complete",
-                config.get::<Value>("on_complete").unwrap_or(Value::Nil),
+                "primary_key",
+                config.get::<Value>("primary_key").unwrap_or(Value::Nil),
+            )?;
+            endpoint.set(
+                "cursor_field",
+                config.get::<Value>("cursor_field").unwrap_or(Value::Nil),
             )?;
 
             endpoints.set(len + 1, endpoint)?;
@@ -186,10 +255,6 @@ pub(crate) fn create_pipeline_userdata(
     // p.config (read-only table)
     let config_table = json_value_to_table(lua, &config)?;
     p.set("config", config_table)?;
-
-    // p.state (read-write table)
-    let state_table = lua.create_table()?;
-    p.set("state", state_table)?;
 
     Ok(p)
 }
@@ -207,10 +272,10 @@ fn json_value_to_table(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Tab
 }
 
 /// Extract pipeline from Lua registry storage
-fn extract_pipeline(lua: &Lua, config: serde_json::Value) -> Result<Pipeline> {
+fn extract_pipeline(lua: &Lua, config: serde_json::Value, meta: ConnectorMeta) -> Result<Pipeline> {
     let storage: Table = lua.named_registry_value(PIPELINE_REGISTRY_KEY)?;
 
-    let mut pipeline = Pipeline::new(config);
+    let mut pipeline = Pipeline::new(config, meta);
 
     // Extract base_url
     if let Ok(url) = storage.get::<String>("base_url") {
@@ -286,12 +351,20 @@ fn extract_pipeline(lua: &Lua, config: serde_json::Value) -> Result<Pipeline> {
         // Records path
         let records_path: Option<String> = ep_table.get("records_path").ok();
 
-        // on_complete
-        let on_complete = if let Ok(f) = ep_table.get::<Function>("on_complete") {
-            Some(lua.create_registry_value(f)?)
+        // Primary key (table of strings, default ["id"])
+        let primary_key = if let Ok(pk_table) = ep_table.get::<Table>("primary_key") {
+            let mut keys = Vec::new();
+            for pair in pk_table.pairs::<i64, String>() {
+                let (_, v) = pair?;
+                keys.push(v);
+            }
+            keys
         } else {
-            None
+            vec!["id".to_string()]
         };
+
+        // Cursor field (optional string)
+        let cursor_field: Option<String> = ep_table.get("cursor_field").ok();
 
         pipeline.endpoints.push(Endpoint {
             name,
@@ -300,37 +373,39 @@ fn extract_pipeline(lua: &Lua, config: serde_json::Value) -> Result<Pipeline> {
             headers,
             map_fn,
             records_path,
-            on_complete,
+            primary_key,
+            cursor_field,
         });
-    }
-
-    // Extract middleware
-    let middleware: Table = storage.get("middleware")?;
-    for pair in middleware.pairs::<i64, Function>() {
-        let (_, f) = pair?;
-        pipeline.middleware.push(lua.create_registry_value(f)?);
     }
 
     Ok(pipeline)
 }
 
-/// Load and execute a connector file, returning the built pipeline
-pub fn load_connector(lua: &Lua, path: &str, config: serde_json::Value) -> Result<Pipeline> {
+/// Load a connector from Lua source code, returning the built pipeline.
+pub fn load_connector_from_source(
+    lua: &Lua,
+    source: &str,
+    config: serde_json::Value,
+) -> Result<Pipeline> {
+    let meta = parse_frontmatter(source);
     let p = create_pipeline_userdata(lua, config.clone())?;
-
-    // Load and execute the connector file
-    let code = std::fs::read_to_string(path)?;
-    let connector_fn: Function = lua.load(&code).eval()?;
-
-    // Call the connector function with the pipeline object
+    let connector_fn: Function = lua.load(source).eval()?;
     connector_fn.call::<()>(p)?;
-
-    // Extract the built pipeline from registry
-    extract_pipeline(lua, config)
+    extract_pipeline(lua, config, meta)
 }
 
-/// Execute the pipeline
-pub async fn execute(pipeline: &Pipeline, lua: &Lua, http: &HttpClient) -> Result<()> {
+/// Load and execute a connector file, returning the built pipeline.
+pub fn load_connector(lua: &Lua, path: &str, config: serde_json::Value) -> Result<Pipeline> {
+    let code = std::fs::read_to_string(path)?;
+    load_connector_from_source(lua, &code, config)
+}
+
+/// Execute the pipeline, returning structured results for each endpoint.
+pub async fn execute(pipeline: &Pipeline, lua: &Lua, http: &HttpClient) -> Result<RunResult> {
+    use crate::strategy::OutputFormat;
+    use std::time::Instant;
+
+    let total_start = Instant::now();
     let base_url = pipeline.base_url.as_ref().ok_or(LongbowError::NoBaseUrl)?;
 
     let output_config = pipeline.output.as_ref().ok_or(LongbowError::NoOutput)?;
@@ -338,7 +413,10 @@ pub async fn execute(pipeline: &Pipeline, lua: &Lua, http: &HttpClient) -> Resul
     // Create output directory if needed
     std::fs::create_dir_all(&output_config.path)?;
 
+    let mut endpoint_results = Vec::new();
+
     for endpoint in &pipeline.endpoints {
+        let ep_start = Instant::now();
         println!("Syncing endpoint: {}", endpoint.name);
 
         let mut ctx = Context::new(
@@ -408,17 +486,47 @@ pub async fn execute(pipeline: &Pipeline, lua: &Lua, http: &HttpClient) -> Resul
             }
         }
 
+        // Compute cursor value: max(cursor_field) across all records
+        let cursor_value = endpoint.cursor_field.as_ref().and_then(|field| {
+            all_records
+                .iter()
+                .filter_map(|r| r.get(field).and_then(|v| v.as_str()))
+                .max()
+                .map(String::from)
+        });
+
         println!(
             "  Endpoint {} complete: {} total records",
             endpoint.name,
             all_records.len()
         );
 
+        // Compute output path
+        let ext = match output_config.format {
+            OutputFormat::Parquet => "parquet",
+            OutputFormat::Jsonl => "jsonl",
+        };
+        let output_path = format!("{}/{}.{}", output_config.path, endpoint.name, ext);
+
         // Write output
         write_output(output_config, &endpoint.name, &all_records)?;
+
+        endpoint_results.push(EndpointResult {
+            name: endpoint.name.clone(),
+            parquet_path: Some(output_path),
+            rows: all_records.len(),
+            primary_key: endpoint.primary_key.clone(),
+            cursor_field: endpoint.cursor_field.clone(),
+            cursor_value,
+            duration_ms: ep_start.elapsed().as_millis() as u64,
+        });
     }
 
-    Ok(())
+    Ok(RunResult {
+        meta: pipeline.meta.clone(),
+        endpoints: endpoint_results,
+        duration_ms: total_start.elapsed().as_millis() as u64,
+    })
 }
 
 /// Apply authentication strategy

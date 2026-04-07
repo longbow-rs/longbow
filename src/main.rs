@@ -20,7 +20,7 @@ enum Commands {
         /// Path to connector Lua file
         connector: PathBuf,
 
-        /// Path to config YAML file
+        /// Path to config TOML file
         #[arg(long)]
         config: PathBuf,
 
@@ -78,6 +78,17 @@ async fn run_sync(
 
     if dry_run {
         println!("\n=== DRY RUN ===");
+        if let Some(name) = &pipeline.meta.name {
+            print!("Connector: {name}");
+            if let Some(version) = &pipeline.meta.version {
+                print!(" v{version}");
+            }
+            println!();
+        }
+        if let Some(desc) = &pipeline.meta.description {
+            println!("Description: {desc}");
+        }
+        println!("Source hash: {}", &pipeline.meta.source_hash[..12]);
         println!("Base URL: {:?}", pipeline.base_url);
         println!(
             "Auth: {:?}",
@@ -102,14 +113,37 @@ async fn run_sync(
             if !ep.params.is_empty() {
                 println!("    params: {:?}", ep.params);
             }
+            if !ep.primary_key.is_empty() {
+                println!("    primary_key: {:?}", ep.primary_key);
+            }
+            if let Some(cf) = &ep.cursor_field {
+                println!("    cursor_field: {cf}");
+            }
         }
         return Ok(());
     }
 
     println!("\nStarting sync...\n");
     let http = http::HttpClient::new();
-    pipeline::execute(&pipeline, &lua, &http).await?;
+    let result = pipeline::execute(&pipeline, &lua, &http).await?;
 
-    println!("\nSync complete!");
+    // Write result TOML alongside output
+    if let Some(output) = &pipeline.output {
+        let result_path = format!("{}/result.toml", output.path);
+        let toml_str = toml::to_string_pretty(&result)?;
+        std::fs::write(&result_path, toml_str)?;
+        println!("\nResult written to {result_path}");
+    }
+
+    // Print summary
+    println!("\nSync complete in {}ms", result.duration_ms);
+    for ep in &result.endpoints {
+        print!("  {} — {} rows", ep.name, ep.rows);
+        if let Some(cv) = &ep.cursor_value {
+            print!(" (cursor: {cv})");
+        }
+        println!();
+    }
+
     Ok(())
 }

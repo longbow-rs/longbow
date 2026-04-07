@@ -1,0 +1,2 @@
+token = "${GITHUB_TOKEN}"
+output_path = "./data/github/"

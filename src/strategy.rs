@@ -101,14 +101,14 @@ fn value_to_json(lua: &Lua, value: Value) -> LuaResult<serde_json::Value> {
 }
 
 /// Output configuration (special case - always built-in for v1)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[non_exhaustive]
 pub struct OutputConfig {
     pub format: OutputFormat,
     pub path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub enum OutputFormat {
     Parquet,
